@@ -5,9 +5,15 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { createHash } from 'node:crypto';
 import type { ApiClient } from '../api.js';
-import { getClientSlug, normalizeMemory, userParams, withUser, wrapResponse } from '../api.js';
+import { contentPartialOf, getClientSlug, normalizeMemory, userParams, withUser, wrapResponse } from '../api.js';
 import type { ApiConfig, MemoryItem } from '../types.js';
-import { validateSearchResponse, validateListResponse } from '../validate.js';
+import { validateSearchResponse } from '../validate.js';
+
+/** velixar_export paging: rows per /memory/list call, total ceiling, and a page bound so an
+ *  empty-page walk cannot spin. */
+const EXPORT_PAGE = 200;
+const EXPORT_CEILING = 50_000;
+const EXPORT_MAX_PAGES = 1_000;
 
 // ── Idempotency Cache ──
 // Tracks content hashes of recently stored memories to prevent duplicates on retry.
@@ -199,13 +205,13 @@ export const lifecycleTools: Tool[] = [
       properties: {
         format: { type: 'string', enum: ['json', 'markdown'], description: 'Export format (default: json)' },
         query: { type: 'string', description: 'Optional: filter by search query' },
-        limit: { type: 'number', description: 'Max memories to export (default 50)' },
+        limit: { type: 'number', description: 'Max memories to export (default 50, up to 50,000; paged)' },
         include_graph: { type: 'boolean', description: 'Include graph entities and relationships (default: false)' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Filter by tags (AND logic)' },
         tier: { type: 'number', description: 'Filter by memory tier' },
         before: { type: 'string', description: 'ISO timestamp — only export memories created before this time' },
         after: { type: 'string', description: 'ISO timestamp — only export memories created after this time' },
-        all: { type: 'boolean', description: 'Export all memories (overrides limit)' },
+        all: { type: 'boolean', description: 'Export all memories, up to 50,000 (overrides limit). The result states whether it is complete.' },
       },
     },
   },
@@ -931,32 +937,119 @@ export async function handleLifecycleTool(
   }
 
   if (name === 'velixar_export') {
+    // An export must be COMPLETE or SAY it is not. The old version read one /memory/list
+    // page (at most 1,000 rows, no cursor), shipped chunked memories as their head chunk
+    // with no marker (the validator strips total_chunks), and dropped rows without content
+    // in validation. Each of those looked like a whole export. (ADR-0052 D4, 2027-01-01.)
     const format = (args.format as string) || 'json';
-    const exportAll = args.all as boolean;
-    const limit = exportAll ? 1000 : Math.min((args.limit as number) || 50, 200);
+    const exportAll = args.all === true;
+    const requested = exportAll
+      ? EXPORT_CEILING
+      : Math.max(1, Math.min(Number(args.limit) || 50, EXPORT_CEILING));
     const query = args.query as string | undefined;
     const includeGraph = args.include_graph as boolean;
 
-    let memories: Array<Record<string, unknown>> = [];
+    type Row = { id: string; content: string; tags: string[]; created_at?: string; tier?: number;
+                 content_partial?: unknown };
+    const rows: Row[] = [];
+    const unreadableIds: string[] = [];
+    const partialIds: string[] = [];
+    let reassembled = 0;
+    let pages = 0;
+    let exhausted = false;
+    let storeExpected: number | undefined;
+    let ranked = false;
+
     if (query) {
-      const params = userParams(config, { q: query, limit: String(limit) });
+      // Search returns the top N by relevance; it cannot page. Say so instead of implying
+      // the result is every matching memory.
+      ranked = true;
+      const params = userParams(config, { q: query, limit: String(Math.min(requested, 200)) });
       if (args.tags) params.set('tags', (args.tags as string[]).join(','));
       if (args.before) params.set('before', args.before as string);
       if (args.after) params.set('after', args.after as string);
       if (args.tier !== undefined) params.set('tier', String(args.tier));
       const raw = await api.get<unknown>(`/memory/search?${params}`, true);
       const validated = validateSearchResponse(raw, '/memory/search');
-      memories = validated.memories as unknown as Array<Record<string, unknown>>;
+      for (const m of validated.memories as unknown as Array<Record<string, any>>) {
+        rows.push({ id: m.id, content: m.content, tags: m.tags || [], created_at: m.created_at, tier: m.tier });
+      }
+      pages = 1;
     } else {
-      const params = userParams(config, { limit: String(limit) });
-      if (args.tags) params.set('tags', (args.tags as string[]).join(','));
-      if (args.before) params.set('before', args.before as string);
-      if (args.after) params.set('after', args.after as string);
-      if (args.tier !== undefined) params.set('tier', String(args.tier));
-      const raw = await api.get<unknown>(`/memory/list?${params}`, true);
-      const validated = validateListResponse(raw, '/memory/list');
-      memories = validated.memories as unknown as Array<Record<string, unknown>>;
+      // Page /memory/list by cursor. sort=tier reorders only within a page, so the cursor
+      // walks store order; the time sorts walk a bounded window and would skip rows here.
+      let cursor: string | undefined;
+      while (rows.length + unreadableIds.length < requested) {
+        if (pages >= EXPORT_MAX_PAGES) break;
+        const want = Math.min(EXPORT_PAGE, requested - rows.length - unreadableIds.length);
+        const params = userParams(config, { limit: String(want), sort: 'tier' });
+        if (args.tags) params.set('tags', (args.tags as string[]).join(','));
+        if (args.before) params.set('before', args.before as string);
+        if (args.after) params.set('after', args.after as string);
+        if (args.tier !== undefined) params.set('tier', String(args.tier));
+        if (cursor) params.set('cursor', cursor);
+        const raw = await api.get<unknown>(`/memory/list?${params}`, true);
+        if (!raw || typeof raw !== 'object') throw new Error('/memory/list returned no body; export not produced');
+        const page = raw as Record<string, unknown>;
+        if (page.error) throw new Error(String(page.error));
+        pages++;
+        const cov = page.coverage as Record<string, unknown> | undefined;
+        if (storeExpected === undefined && cov && typeof cov.expected === 'number') storeExpected = cov.expected;
+        for (const r of (Array.isArray(page.memories) ? page.memories : []) as Array<Record<string, any>>) {
+          if (!r || typeof r.id !== 'string') continue;
+          if (typeof r.content !== 'string' || r.content === '') { unreadableIds.push(r.id); continue; }
+          const row: Row = { id: r.id, content: r.content, tags: Array.isArray(r.tags) ? r.tags : [],
+                             created_at: r.created_at, tier: r.tier };
+          const partial = contentPartialOf(r as any);
+          if (partial) row.content_partial = partial;
+          rows.push(row);
+        }
+        const next = typeof page.cursor === 'string' && page.cursor !== ''
+          ? page.cursor
+          : (typeof page.cursor === 'number' ? String(page.cursor) : undefined);
+        if (next === undefined) { exhausted = true; break; }
+        if (next === cursor) throw new Error('/memory/list cursor did not advance; export stopped');
+        cursor = next;
+      }
+
+      // Reassemble chunked rows through GET /memory/{id}, which is what velixar_inspect
+      // reads. A failed fetch keeps the head chunk and leaves the row marked partial.
+      const chunked = rows.filter(r => {
+        const p = r.content_partial as { reason?: string[] } | undefined;
+        return p?.reason?.includes('chunking');
+      });
+      for (let i = 0; i < chunked.length; i += 5) {
+        await Promise.all(chunked.slice(i, i + 5).map(async (row) => {
+          try {
+            const res = await api.get<unknown>(`/memory/${encodeURIComponent(row.id)}`, true) as Record<string, any>;
+            const full = res && typeof res === 'object' && res.memory && typeof res.memory.content === 'string'
+              ? res.memory.content as string : undefined;
+            if (full && full.length >= row.content.length && !contentPartialOf(res.memory)) {
+              row.content = full;
+              delete row.content_partial;
+              reassembled++;
+            }
+          } catch { /* stays partial, and is reported below */ }
+        }));
+      }
     }
+    for (const r of rows) if (r.content_partial) partialIds.push(r.id);
+
+    const stoppedAtLimit = !ranked && !exhausted;
+    const shortOfStore = storeExpected !== undefined
+      && rows.length + unreadableIds.length < storeExpected - 3;   // backend race tolerance
+    const complete = !ranked && exhausted && unreadableIds.length === 0
+      && partialIds.length === 0 && !shortOfStore;
+    const accounting = {
+      complete,
+      ...(ranked ? { ranked_top_n: true, note: 'query exports return the top matches by relevance, not every matching memory; omit query for a full export' } : {}),
+      stopped_at_limit: stoppedAtLimit,
+      pages,
+      reassembled,
+      partial_ids: partialIds,
+      unreadable_ids: unreadableIds,
+      ...(storeExpected !== undefined ? { store_expected: storeExpected } : {}),
+    };
 
     let graph: Record<string, unknown> | undefined;
     if (includeGraph) {
@@ -966,21 +1059,24 @@ export async function handleLifecycleTool(
     }
 
     if (format === 'markdown') {
-      const md = memories.map((m: any) => {
+      const md = rows.map((m) => {
         const tags = m.tags?.length ? `Tags: ${m.tags.join(', ')}` : '';
         const date = m.created_at || '';
-        return `## ${m.id}\n${date ? `*${date}*\n` : ''}\n${m.content}\n\n${tags}`;
+        const part = m.content_partial ? '\n\n*(partial: full content via velixar_inspect)*' : '';
+        return `## ${m.id}\n${date ? `*${date}*\n` : ''}\n${m.content}${part}\n\n${tags}`;
       }).join('\n\n---\n\n');
-      return { text: JSON.stringify(wrapResponse({ format: 'markdown', count: memories.length, content: md, ...(graph ? { graph } : {}) }, config)) };
+      return { text: JSON.stringify(wrapResponse({ format: 'markdown', count: rows.length, ...accounting, content: md, ...(graph ? { graph } : {}) }, config)) };
     }
 
     return {
       text: JSON.stringify(wrapResponse({
         format: 'json',
-        count: memories.length,
-        memories: memories.map((m: any) => ({
+        count: rows.length,
+        ...accounting,
+        memories: rows.map((m) => ({
           id: m.id, content: m.content, tags: m.tags || [],
           created_at: m.created_at, tier: m.tier,
+          ...(m.content_partial ? { content_partial: m.content_partial } : {}),
         })),
         ...(graph ? { graph } : {}),
       }, config)),
